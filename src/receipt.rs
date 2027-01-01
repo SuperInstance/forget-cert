@@ -22,7 +22,7 @@ pub const DOM_TOMBSTONE: &[u8] = b"forget-cert/tombstone/v1";
 /// Key-shred marker domain: SHA-256 of this prefix || target digest marks a
 /// record as a cryptographic-erasure key-shred.
 pub const DOM_KEY_SHRED: &[u8] = b"forget-cert/key-shred/v1";
-/// Key-commitment domain (reserved for stage 2 key-wrap witnesses).
+/// Key-commitment domain (reserved; stage 2 still commits SHA-256 of the key).
 pub const DOM_KEY_COMMIT: &[u8] = b"forget-cert/key-commitment/v1";
 /// Shred-pattern domain: the value a key slot is wiped to on key-shred.
 pub const DOM_SHRED_PATTERN: &[u8] = b"forget-cert/shred-pattern/v1";

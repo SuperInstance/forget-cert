@@ -79,8 +79,12 @@ pub enum ErasureVerdict {
     /// Logical erasure verified: target invisible to the system, tombstone
     /// chain-bound; bytes may remain recoverable by a holder.
     ErasedLogical,
-    /// Cryptographic erasure verified: target unrecoverable by any holder,
-    /// key-shred chain-bound.
+    /// Cryptographic erasure verified: key-shred chain-bound, the key slot
+    /// holds the shred pattern, and the remaining archive is the
+    /// authenticated ciphertext named by the receipt. Without the content
+    /// key, recovering the plaintext from that archive is infeasible. A
+    /// master-seed holder can still re-derive the key; that limit is
+    /// outside this verdict.
     ErasedCryptographic,
     /// Not erased: the claim is consistent but the chain/store contradicts it.
     NotErased(NotErasedReason),

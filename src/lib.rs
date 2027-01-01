@@ -36,10 +36,13 @@
 //! # What it does not do
 //!
 //! It does not erase from real disks, backups, replicas or crash logs; it
-//! proves erasure *within the chain-bound state it owns*. The cryptographic
-//! mode models key-wrap + destroy with a toy stream cipher; see the threat
-//! model in README.md and RESULTS.md for exactly what the proof does and does
-//! not guarantee.
+//! proves erasure *within the chain-bound state it owns*. Stage 2 stores
+//! content under ChaCha20-Poly1305 (RFC 8439). Cryptographic erasure means
+//! the content key is destroyed and the remaining archive is authenticated
+//! ciphertext. A master-seed holder can still re-derive content keys: KMS
+//! custody is not implemented. Replica receipts, when used, name instructed
+//! versus confirmed and do not prove replica-media erasure. See README.md
+//! and RESULTS.md.
 //!
 //! # Example
 //!
@@ -67,13 +70,22 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod aead;
+pub mod ledger;
 pub mod receipt;
+pub mod replica;
 pub mod store;
 pub mod verify;
 
+pub use aead::{open as aead_open, seal as aead_seal, AeadError};
+pub use ledger::{ledger_accepts, to_ledger_receipt, LEDGER_ACTOR};
 pub use receipt::{
     decode_error_kind, DecodeError, ErasureMode, ErasureReceipt, ErasureRequest, ErasureWitness,
     RECEIPT_MAGIC, RECEIPT_VERSION,
+};
+pub use replica::{
+    ReplicaEraseScope, ReplicaNote, ReplicaScopeError, ReplicaStatus, REPLICA_SCOPE_MAGIC,
+    REPLICA_SCOPE_VERSION,
 };
 pub use store::{shred_marker, shred_pattern, tombstone_marker, ErasureStore, StoreError};
 pub use verify::{

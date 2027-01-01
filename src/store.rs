@@ -1,12 +1,13 @@
 //! The erasure store: a persistent record store whose writes and erasures are
 //! all append-only, hash-chained operations.
 //!
-//! Every record's content is stored as ciphertext under a per-target content
-//! key (a toy stream cipher — see the threat model in README.md). Logical
-//! erasure tombstones the target in the chain but leaves the key alive; the
-//! bytes stay recoverable by a holder. Cryptographic erasure destroys the
-//! key (key-shred): the ciphertext remains, but no holder can reconstruct the
-//! plaintext from it anymore.
+//! Every record's content is stored as ChaCha20-Poly1305 ciphertext under a
+//! per-target content key (RFC 8439; see the threat model in README.md).
+//! Logical erasure tombstones the target in the chain but leaves the key
+//! alive; the bytes stay recoverable by a holder. Cryptographic erasure
+//! destroys the key (key-shred): the authenticated ciphertext remains, and
+//! without the key, reconstructing the plaintext is infeasible. A master-seed
+//! holder can still re-derive content keys; KMS custody is out of scope.
 //!
 //! The chain itself is a [`weight_journal::Journal`]; erasure records use the
 //! same fixed record shape as writes, with domain-separated digests as their
@@ -19,6 +20,7 @@ use weight_journal::{
     AppendError, Hlc, Journal, Kind, QuantFormat, Record, Region, VerifyError, GENESIS_HASH,
 };
 
+use crate::aead::{open, seal, AeadError};
 use crate::receipt::{
     ErasureMode, ErasureReceipt, ErasureRequest, ErasureWitness, DOM_KEY_SHRED, DOM_SHRED_PATTERN,
     DOM_TOMBSTONE,
@@ -26,6 +28,17 @@ use crate::receipt::{
 
 /// Domain-separation prefix for content-key derivation.
 pub const DOM_CONTENT_KEY: &[u8] = b"forget-cert/content-key/v1";
+/// Domain-separation prefix for the per-write AEAD nonce.
+pub const DOM_AEAD_NONCE: &[u8] = b"forget-cert/aead-nonce/v1";
+/// Domain-separation prefix for the AEAD additional authenticated data.
+pub const DOM_AEAD_AAD: &[u8] = b"forget-cert/aead-aad/v1";
+
+/// Archive layout: 12-byte nonce || ciphertext || 16-byte tag.
+pub const ARCHIVE_NONCE_LEN: usize = 12;
+/// Poly1305 tag length in the archive.
+pub const ARCHIVE_TAG_LEN: usize = 16;
+/// Minimum archive length (nonce + tag, empty ciphertext is refused at write).
+pub const ARCHIVE_MIN_LEN: usize = ARCHIVE_NONCE_LEN + ARCHIVE_TAG_LEN;
 
 /// A target's content key state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +62,9 @@ struct Entry {
     /// Whether the target is still addressable in the live view.
     live: bool,
     key: KeyState,
+    /// Write generation. Incremented on overwrite so the AEAD nonce changes
+    /// while the content key stays bound to the target.
+    generation: u64,
 }
 
 /// Why a store operation failed.
@@ -60,6 +76,8 @@ pub enum StoreError {
     TargetErased,
     /// The underlying journal refused the append.
     Append(AppendError),
+    /// The archived ciphertext failed AEAD authentication.
+    AuthenticationFailed,
 }
 
 impl From<AppendError> for StoreError {
@@ -74,6 +92,7 @@ impl core::fmt::Display for StoreError {
             StoreError::TargetUnknown => f.write_str("target unknown"),
             StoreError::TargetErased => f.write_str("target already erased"),
             StoreError::Append(e) => write!(f, "journal append failed: {:?}", e),
+            StoreError::AuthenticationFailed => f.write_str("ciphertext authentication failed"),
         }
     }
 }
@@ -86,18 +105,59 @@ pub struct ErasureStore<const N: usize> {
     entries: BTreeMap<[u8; 32], Entry>,
 }
 
-/// Deterministic keystream block for the toy cipher: SHA-256(key || counter).
-fn stream_block(key: &[u8; 32], counter: u32) -> [u8; 32] {
-    let c = counter.to_be_bytes();
-    Sha256::digest_parts(&[key, &c])
+/// Deterministic 96-bit nonce for one write generation. The nonce is stored
+/// in the archive; derivation is deterministic so replay stays byte-identical.
+fn nonce_for(key: &[u8; 32], target_digest: &[u8; 32], generation: u64) -> [u8; 12] {
+    let g = generation.to_le_bytes();
+    let digest = Sha256::digest_parts(&[DOM_AEAD_NONCE, key, target_digest, &g]);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&digest[..12]);
+    nonce
 }
 
-/// XOR the toy stream cipher (its own inverse): encrypt == decrypt.
-fn xor_stream(key: &[u8; 32], data: &[u8]) -> Vec<u8> {
-    data.iter()
-        .enumerate()
-        .map(|(i, b)| b ^ stream_block(key, (i / 32) as u32)[i % 32])
-        .collect()
+/// AAD binds the ciphertext to the target digest.
+fn aad_for(target_digest: &[u8; 32]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(DOM_AEAD_AAD.len() + 32);
+    aad.extend_from_slice(DOM_AEAD_AAD);
+    aad.extend_from_slice(target_digest);
+    aad
+}
+
+fn seal_archive(
+    key: &[u8; 32],
+    target_digest: &[u8; 32],
+    generation: u64,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    let nonce = nonce_for(key, target_digest, generation);
+    let aad = aad_for(target_digest);
+    let (ciphertext, tag) = seal(key, &nonce, &aad, plaintext).map_err(|e| match e {
+        AeadError::TagMismatch => StoreError::AuthenticationFailed,
+        AeadError::MessageTooLong => StoreError::Append(AppendError::BadRegion),
+    })?;
+    let mut archive = Vec::with_capacity(ARCHIVE_NONCE_LEN + ciphertext.len() + ARCHIVE_TAG_LEN);
+    archive.extend_from_slice(&nonce);
+    archive.extend_from_slice(&ciphertext);
+    archive.extend_from_slice(&tag);
+    Ok(archive)
+}
+
+fn open_archive(
+    key: &[u8; 32],
+    target_digest: &[u8; 32],
+    archive: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    if archive.len() < ARCHIVE_MIN_LEN {
+        return Err(StoreError::AuthenticationFailed);
+    }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&archive[..ARCHIVE_NONCE_LEN]);
+    let tag_at = archive.len() - ARCHIVE_TAG_LEN;
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&archive[tag_at..]);
+    let ciphertext = &archive[ARCHIVE_NONCE_LEN..tag_at];
+    let aad = aad_for(target_digest);
+    open(key, &nonce, &aad, ciphertext, &tag).map_err(|_| StoreError::AuthenticationFailed)
 }
 
 /// Stable tensor id for a target: the first 8 bytes of its digest, BE.
@@ -159,18 +219,18 @@ impl<const N: usize> ErasureStore<N> {
             return Err(StoreError::Append(AppendError::NoRegions));
         }
         let key = self.content_key(&target_digest);
-        let ciphertext = xor_stream(&key, content);
         let content_digest = Sha256::digest_parts(&[content]);
         let tensor_id = tensor_id_for(&target_digest);
-        let old_digest = match self.entries.get(&target_digest) {
+        let (old_digest, generation) = match self.entries.get(&target_digest) {
             Some(e) => {
                 if !e.live {
                     return Err(StoreError::TargetErased);
                 }
-                e.content_digest
+                (e.content_digest, e.generation.saturating_add(1))
             }
-            None => GENESIS_HASH,
+            None => (GENESIS_HASH, 1),
         };
+        let ciphertext = seal_archive(&key, &target_digest, generation, content)?;
         let regions = [Region::new(0, content.len() as u64)
             .ok_or(StoreError::Append(AppendError::BadRegion))?];
         let idx = self.journal.append(
@@ -190,6 +250,7 @@ impl<const N: usize> ErasureStore<N> {
             content_digest,
             live: true,
             key: KeyState::Live(key),
+            generation,
         };
         self.entries.insert(target_digest, entry);
         Ok(idx)
@@ -203,7 +264,7 @@ impl<const N: usize> ErasureStore<N> {
             return None;
         }
         match e.key {
-            KeyState::Live(key) => Some(xor_stream(&key, &e.ciphertext)),
+            KeyState::Live(key) => open_archive(&key, target_digest, &e.ciphertext).ok(),
             KeyState::Shredded(_) => None,
         }
     }
@@ -221,9 +282,41 @@ impl<const N: usize> ErasureStore<N> {
             .get(target_digest)
             .ok_or(StoreError::TargetUnknown)?;
         match e.key {
-            KeyState::Live(key) => Ok(Some(xor_stream(&key, &e.ciphertext))),
+            KeyState::Live(key) => {
+                let plaintext = open_archive(&key, target_digest, &e.ciphertext)?;
+                Ok(Some(plaintext))
+            }
             KeyState::Shredded(_) => Ok(None),
         }
+    }
+
+    /// The archived bytes of a target: nonce || ciphertext || tag.
+    pub fn archive_bytes(&self, target_digest: &[u8; 32]) -> Option<&[u8]> {
+        self.entries
+            .get(target_digest)
+            .map(|e| e.ciphertext.as_slice())
+    }
+
+    /// Tamper drill: mutable archive bytes. Flipping a byte must make
+    /// authentication fail while the key is live.
+    pub fn archive_mut(&mut self, target_digest: &[u8; 32]) -> Option<&mut Vec<u8>> {
+        self.entries
+            .get_mut(target_digest)
+            .map(|e| &mut e.ciphertext)
+    }
+
+    /// Tamper drill: put the content key back after a shred. The verifier
+    /// must then return `NotErased`, never `ErasedCryptographic`. The store
+    /// still holds the master seed, so this drill re-derives the key; that
+    /// is the disclosed stage-2 limit, not a KMS.
+    pub fn restore_key_drill(&mut self, target_digest: &[u8; 32]) -> Result<(), StoreError> {
+        let key = self.content_key(target_digest);
+        let entry = self
+            .entries
+            .get_mut(target_digest)
+            .ok_or(StoreError::TargetUnknown)?;
+        entry.key = KeyState::Live(key);
+        Ok(())
     }
 
     /// Execute an erasure: append the tombstone (logical) or key-shred
@@ -450,11 +543,29 @@ mod tests {
     }
 
     #[test]
-    fn cipher_roundtrip_and_multi_block() {
-        let key = [5u8; 32];
+    fn aead_roundtrip_and_multi_block() {
+        let mut s = seeded();
+        let t = [0xee; 32];
         let data: Vec<u8> = (0..100).map(|i| (i % 251) as u8).collect();
-        let ct = xor_stream(&key, &data);
-        assert_ne!(ct, data);
-        assert_eq!(xor_stream(&key, &ct), data);
+        s.write(t, &data, 1, Hlc::new(1000, 0).unwrap()).unwrap();
+        let archive = s.archive_bytes(&t).unwrap();
+        assert_ne!(
+            &archive[ARCHIVE_NONCE_LEN..archive.len() - ARCHIVE_TAG_LEN],
+            data.as_slice()
+        );
+        assert_eq!(s.is_addressable(&t), Some(data));
+    }
+
+    #[test]
+    fn tampered_archive_fails_authentication() {
+        let mut s = seeded();
+        let t = [0xab; 32];
+        s.write(t, b"hello", 1, Hlc::new(1000, 0).unwrap()).unwrap();
+        s.archive_mut(&t).unwrap()[ARCHIVE_NONCE_LEN] ^= 0x01;
+        assert_eq!(s.is_addressable(&t), None);
+        assert_eq!(
+            s.recover_as_holder(&t),
+            Err(StoreError::AuthenticationFailed)
+        );
     }
 }

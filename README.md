@@ -11,9 +11,9 @@ operation**:
   (tombstoned in an append-only hash chain), but the bytes may remain
   recoverable by a holder.
 - **Cryptographic erasure** — the targeted record's content key is destroyed
-  (key-shred). The ciphertext may remain, but *no holder can reconstruct the
-  plaintext* from it anymore, and the receipt carries a chain-bound commitment
-  proving the key is gone.
+  (key-shred). The remaining archive is ChaCha20-Poly1305 ciphertext. Without
+  the key, reconstructing the plaintext is infeasible, and the receipt
+  carries a chain-bound commitment proving the key slot was wiped.
 
 A regulator does not take the system's word for it: every erasure produces an
 `ErasureReceipt` bound into the chain, and `verify_erasure` checks the claim
@@ -51,8 +51,10 @@ assert_eq!(verify_erasure(&receipt, &store), ErasureVerdict::ErasedCryptographic
   self-authenticating receipt digest. Any field tamper is detected.
 - `ErasureStore` — a record store whose writes are chain-bound
   (`weight-journal` hash chain) and whose erasures append tombstone or
-  key-shred records. Content is stored encrypted under a per-record content
-  key.
+  key-shred records. Content is stored as RFC 8439 ChaCha20-Poly1305
+  ciphertext under a per-record content key. Archive layout is
+  `nonce(12) || ciphertext || tag(16)`. A tampered archive fails
+  authentication and is not returned as plaintext.
 - `verify_erasure(receipt, store)` — typed verdict; negative verdicts name
   their reason (receipt digest mismatch, chain tamper at the exact record
   index, witness not chain-bound, root mismatch, marker mismatch, revival,
@@ -60,36 +62,54 @@ assert_eq!(verify_erasure(&receipt, &store), ErasureVerdict::ErasedCryptographic
 - `to_honest_verdict` — maps the verdict onto the closed `honest-core`
   decision vocabulary (`Accept` / `Refuse(Evidence)` / `Refuse(Malformed)` /
   `Refuse(Inconsistent)`).
+- `ReplicaEraseScope` — names which replicas were instructed to erase and
+  which the operator recorded as confirmed. `Instructed` is not
+  `Confirmed`. This crate does not contact replicas.
+- `to_ledger_receipt` — one `receipt-ledger` row for the verdict. A
+  negative verdict is not upgraded to `Accept`. Unanchored ledger verify
+  is `Unanchored`.
 
 ## Threat model (honest)
 
-Stage 1 proves erasure **within the chain-bound state the store owns**, with
-a toy XOR stream cipher and deterministic key derivation from a master seed:
+Stage 2 proves erasure **within the chain-bound state the store owns**,
+with real ChaCha20-Poly1305 (RFC 8439) and deterministic key derivation
+from a master seed:
 
-- Cryptographic erasure guarantees: the key slot holds no key material (it is
-  wiped to a shred pattern); the chain carries only one-way commitments
-  (SHA-256 of the key); what remains in the archive is ciphertext; no holder
-  can decrypt through the store's recovery path. The receipt and chain are
-  tamper-evident.
+- Cryptographic erasure guarantees: the key slot holds no key material (it
+  is wiped to a shred pattern); the chain carries only a one-way commitment
+  (SHA-256 of the key); what remains in the archive is authenticated
+  ciphertext; a tampered ciphertext fails the Poly1305 check; no holder
+  decrypts through the store's recovery path without the content key. The
+  receipt and chain are tamper-evident.
+- Re-derivation of plaintext from the archive **without the content key**
+  is infeasible under the usual ChaCha20-Poly1305 assumptions. That is the
+  stage-2 change from the disclosed stage-1 toy XOR.
 - It does **not** guarantee: erasure from real disks, backups, replicas or
-  crash logs; production-grade cryptography; freedom from a master-seed
-  holder (who can re-derive keys — the seed is the root of trust); protection
-  of the live-view index itself (stage 1 keeps it off-chain); 64-bit tensor-id
-  collision resistance (inherited caveat from `weight-journal`).
+  crash logs; KMS/HSM custody; freedom from a master-seed holder (who can
+  re-derive content keys — the seed is still the root of trust);
+  confirmation that a replica actually erased; protection of the live-view
+  index itself (still kept off-chain); 64-bit tensor-id collision
+  resistance (inherited caveat from `weight-journal`); a formally audited
+  constant-time AEAD implementation.
+
+Replica receipts, when present, record instructed versus confirmed only.
+`all_confirmed` is not a disk or backup erasure claim.
 
 See `RESULTS.md` for measured results and the full disclosure.
+`PRE-REGISTRATION.md` freezes the kill tokens.
 
 ## Build
 
 ```
 cargo test                      # stable
 cargo +1.70.0 test              # MSRV
-cargo clippy --all-targets -- -D warnings
+cargo +1.101.0 clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Dependencies: `weight-journal` 0.1.2 (append-only hash chain) and
-`honest-core` 0.1.2 (decision vocabulary). Zero other third-party
-dependencies; `unsafe` is forbidden; MSRV 1.70.
+Dependencies: `weight-journal` 0.1.2 (append-only hash chain),
+`honest-core` 0.1.2 (decision vocabulary), and `receipt-ledger` 0.1.0
+(verdict rows). The AEAD is implemented in this crate; there is no
+third-party crypto dependency. `unsafe` is forbidden; MSRV 1.70.
 
 License: MIT OR Apache-2.0.

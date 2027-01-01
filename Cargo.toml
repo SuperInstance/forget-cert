@@ -13,8 +13,9 @@
 edition = "2021"
 rust-version = "1.70"
 name = "forget-cert"
-version = "0.1.0"
+version = "0.2.0"
 build = false
+publish = true
 autolib = false
 autobins = false
 autoexamples = false
@@ -45,6 +46,10 @@ name = "adversarial"
 path = "tests/adversarial.rs"
 
 [[test]]
+name = "aead_kills"
+path = "tests/aead_kills.rs"
+
+[[test]]
 name = "crypto_unrecoverable"
 path = "tests/crypto_unrecoverable.rs"
 
@@ -57,12 +62,23 @@ name = "replay"
 path = "tests/replay.rs"
 
 [[test]]
+name = "replica_ledger"
+path = "tests/replica_ledger.rs"
+
+[[test]]
+name = "rfc8439"
+path = "tests/rfc8439.rs"
+
+[[test]]
 name = "tamper"
 path = "tests/tamper.rs"
 
 [dependencies.honest-core]
 version = "0.1.2"
 default-features = false
+
+[dependencies.receipt-ledger]
+version = "0.1.0"
 
 [dependencies.weight-journal]
 version = "0.1.2"

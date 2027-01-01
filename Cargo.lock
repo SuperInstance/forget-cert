@@ -4,9 +4,10 @@ version = 3
 
 [[package]]
 name = "forget-cert"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "honest-core",
+ "receipt-ledger",
  "weight-journal",
 ]
 
@@ -15,6 +16,16 @@ name = "honest-core"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fadb8ae8566dec99ffaa2a59133844d53e8469182cc49fe32cc7471af01001f"
+
+[[package]]
+name = "receipt-ledger"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d42a524677e6b314a61ea4e7c363b38bb6533e1f78ebdb1f578be5812005f4c3"
+dependencies = [
+ "honest-core",
+ "weight-journal",
+]
 
 [[package]]
 name = "weight-journal"
