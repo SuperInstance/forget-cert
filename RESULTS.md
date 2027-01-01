@@ -1,8 +1,10 @@
 # RESULTS — forget-cert 0.2.0, stage 2 (real AEAD)
 
-Date: 2027-01-01. publish=false. Built in worktree
+Date: 2027-01-01. Built in worktree
 `/home/proart/tmp/wt-grok9-forget` on branch
-`grok/grok9-forget-refine-20270101`. Not published.
+`grok/grok9-forget-refine-20270101`. This run did not publish
+(publish=false at gate time); root gated and published 0.2.0 on crates.io
+(2027-01-01). 0.2.1 is a prose-hygiene patch; no code change.
 
 PRE-REGISTRATION.md sha256
 `ad76469f8578efc6022db8fc00b084d4c0da79a3e24175d87354b048a88d0112`
